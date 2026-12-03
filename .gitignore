@@ -15,3 +15,6 @@ replay_pid*.log
 .DS_Store
 Desktop.ini
 Thumbs.db
+
+# Course submission artifacts
+/deliverables/
