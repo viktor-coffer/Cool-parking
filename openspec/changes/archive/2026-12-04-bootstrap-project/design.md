@@ -2,7 +2,7 @@
 
 ## Context
 
-В рабочей папке пока нет Git-репозитория, сборки и исполняемого приложения. [ADR-001](../../../docs/architecture/decisions/001-modules.md) задаёт границы будущих модулей. [ADR-002](../../../docs/architecture/decisions/002-reservations.md) определяет ограничения бронирования в PostgreSQL.
+В рабочей папке пока нет Git-репозитория, сборки и исполняемого приложения. [ADR-001](../../../../docs/architecture/decisions/001-modules.md) задаёт границы будущих модулей. [ADR-002](../../../../docs/architecture/decisions/002-reservations.md) определяет ограничения бронирования в PostgreSQL.
 
 ## Goals / Non-Goals
 
