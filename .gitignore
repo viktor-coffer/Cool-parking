@@ -1,2 +1,17 @@
-.gradle/
+# Gradle
+/.gradle/
 /build/
+
+# IntelliJ IDEA
+/.idea/
+/out/
+*.iml
+
+# JVM crash reports
+hs_err_pid*.log
+replay_pid*.log
+
+# OS metadata
+.DS_Store
+Desktop.ini
+Thumbs.db
