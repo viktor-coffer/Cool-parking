@@ -57,9 +57,11 @@ Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8080/reservations' -Conten
 
 ## Документация
 
-- [Требования к сервису](docs/requirements/functional.md)
+- [Действующие спецификации](openspec/specs/) · [Предметная модель](docs/domain.md)
 - [Архитектура и проектные решения](docs/architecture/overview.md)
 - [Технологический стек](docs/technology.md)
-- [План тестирования](docs/testing.md)
+- [Тестирование](docs/testing.md)
+
+[Дорожная карта](plans/roadmap.md) · [Бэклог](plans/backlog/README.md)
 
 Инструкции для агентов — в [AGENTS.md](AGENTS.md).
