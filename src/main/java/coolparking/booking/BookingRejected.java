@@ -6,7 +6,10 @@ final class BookingRejected extends RuntimeException {
         INVALID_REQUEST,
         SPOT_NOT_FOUND,
         SPOT_INCOMPATIBLE,
-        RESERVATION_CONFLICT
+        RESERVATION_CONFLICT,
+        RESERVATION_NOT_FOUND,
+        RESERVATION_EXPIRED,
+        RESERVATION_CANCELLED
     }
 
     private final Reason reason;

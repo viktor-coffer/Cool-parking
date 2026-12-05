@@ -2,5 +2,9 @@ package coolparking.booking;
 
 import java.util.UUID;
 
-record Reservation(UUID id, SpotRequest spot, TimeWindow period) {
+record Reservation(UUID id, SpotRequest spot, TimeWindow period, boolean cancelled) {
+
+    Reservation(UUID id, SpotRequest spot, TimeWindow period) {
+        this(id, spot, period, false);
+    }
 }

@@ -34,7 +34,7 @@ final class BookingDatabaseFixtures {
                 $$
                 """).update();
         jdbc.sql("""
-                CREATE CONSTRAINT TRIGGER booking_test_reject_commit AFTER INSERT ON reservations
+                CREATE CONSTRAINT TRIGGER booking_test_reject_commit AFTER INSERT OR UPDATE ON reservations
                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
                 EXECUTE FUNCTION booking_test_reject_commit()
                 """).update();
@@ -63,7 +63,7 @@ final class BookingDatabaseFixtures {
                 Thread.sleep(Duration.ofMillis(20));
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
-                throw new AssertionError("Interrupted while waiting for concurrent inserts", interrupted);
+                throw new AssertionError("Interrupted while waiting for concurrent reservation writes", interrupted);
             }
         } while (Instant.now().isBefore(deadline));
         throw new AssertionError("Two reservation transactions did not wait for the spot lock");

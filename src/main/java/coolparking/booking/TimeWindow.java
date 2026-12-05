@@ -17,7 +17,7 @@ record TimeWindow(Instant start, Instant end) {
         return start.isBefore(other.end) && other.start.isBefore(end);
     }
 
-    private static boolean isSupported(Instant boundary) {
+    static boolean isSupported(Instant boundary) {
         return boundary != null
                 && !boundary.isBefore(FIRST_SUPPORTED)
                 && !boundary.isAfter(LAST_SUPPORTED)
