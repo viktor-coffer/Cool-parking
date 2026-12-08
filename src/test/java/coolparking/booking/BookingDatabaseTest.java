@@ -2,6 +2,7 @@ package coolparking.booking;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
@@ -9,6 +10,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
+import coolparking.billing.BillingService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -53,11 +55,15 @@ class BookingDatabaseTest {
     private BookingService booking;
 
     @Autowired
+    private BillingService billing;
+
+    @Autowired
     private PlatformTransactionManager transactions;
 
     @AfterEach
     void clearDatabase() {
-        jdbc.sql("TRUNCATE reservations, parking_spots").update();
+        jdbc.sql("TRUNCATE parking_sessions, reservations, parking_spots").update();
+        jdbc.sql("DELETE FROM tariff_versions WHERE id <> 'initial-v1'").update();
     }
 
     @Test
@@ -91,6 +97,39 @@ class BookingDatabaseTest {
         Reservation reservation = earlierBooking.reserve(spot("A"), period);
 
         assertThat(booking.findReservation(reservation.id())).contains(reservation);
+    }
+
+    @Test
+    void selectsTariffVersionAtItsEffectiveInstant() {
+        jdbc.sql("INSERT INTO tariff_versions (id, effective_at) VALUES ('next-v2', :at)")
+                .param("at", OffsetDateTime.ofInstant(NOW, ZoneOffset.UTC)).update();
+
+        assertThat(billing.tariffVersionAt(NOW.minusNanos(1_000))).isEqualTo("initial-v1");
+        assertThat(billing.tariffVersionAt(NOW)).isEqualTo("next-v2");
+        assertThat(billing.tariffVersionAt(NOW.plusSeconds(1))).isEqualTo("next-v2");
+        assertThat(jdbc.sql("SELECT id FROM tariff_versions").query(String.class).list())
+                .containsExactlyInAnyOrder("initial-v1", "next-v2");
+    }
+
+    @Test
+    void extendsOnTheCurrentSpotAfterReassignment() {
+        addSpot("A");
+        addSpot("B");
+        Reservation original = booking.reserve(spot("A"), PERIOD);
+        Instant nextStart = PERIOD.end().plusSeconds(60);
+        booking.reserve(spot("B"), new TimeWindow(nextStart, nextStart.plusSeconds(60)));
+        jdbc.sql("""
+                UPDATE reservations SET spot_id = 'B', assignment_start = lower(period), admitted = true
+                WHERE id = :id
+                """).param("id", original.id()).update();
+
+        Reservation extended = booking.extend(original.id(), nextStart);
+        assertThat(extended.spot().spotId()).isEqualTo("B");
+        assertThat(extended.period()).isEqualTo(new TimeWindow(PERIOD.start(), nextStart));
+        assertThatThrownBy(() -> booking.extend(original.id(), nextStart.plusSeconds(1)))
+                .isInstanceOfSatisfying(BookingRejected.class,
+                        rejection -> assertThat(rejection.reason()).isEqualTo(BookingRejected.Reason.RESERVATION_CONFLICT));
+        assertThat(booking.findReservation(original.id()).orElseThrow().period()).isEqualTo(extended.period());
     }
 
     @Test

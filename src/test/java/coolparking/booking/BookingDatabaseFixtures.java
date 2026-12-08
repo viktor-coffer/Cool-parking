@@ -20,7 +20,7 @@ final class BookingDatabaseFixtures {
             jdbc.sql("SELECT id FROM parking_spots WHERE id = :id FOR NO KEY UPDATE")
                     .param("id", spotId).query(String.class).single();
             race.run();
-            awaitWaitingTransactions();
+            awaitWaitingTransactions(2);
         });
     }
 
@@ -45,18 +45,19 @@ final class BookingDatabaseFixtures {
         jdbc.sql("DROP FUNCTION booking_test_reject_commit()").update();
     }
 
-    private void awaitWaitingTransactions() {
+    void awaitWaitingTransactions(int expected) {
         Instant deadline = Instant.now().plusSeconds(10);
         do {
             long waiting = jdbc.sql("""
-                    SELECT count(DISTINCT waiting.pid)
-                    FROM pg_locks waiting
-                    JOIN pg_locks catalog ON catalog.pid = waiting.pid
-                    WHERE NOT waiting.granted
-                      AND catalog.relation = 'parking_spots'::regclass
-                      AND catalog.mode = 'RowShareLock'
+                    WITH RECURSIVE blocked(pid) AS (
+                        SELECT pg_backend_pid()
+                        UNION
+                        SELECT waiter.pid FROM (SELECT DISTINCT pid FROM pg_locks WHERE NOT granted) waiter
+                        JOIN blocked ON blocked.pid = ANY(pg_blocking_pids(waiter.pid))
+                    )
+                    SELECT count(*) - 1 FROM blocked
                     """).query(Long.class).single();
-            if (waiting == 2) {
+            if (waiting == expected) {
                 return;
             }
             try {
@@ -66,6 +67,6 @@ final class BookingDatabaseFixtures {
                 throw new AssertionError("Interrupted while waiting for concurrent reservation writes", interrupted);
             }
         } while (Instant.now().isBefore(deadline));
-        throw new AssertionError("Two reservation transactions did not wait for the spot lock");
+        throw new AssertionError(expected + " transactions did not wait for the test transaction");
     }
 }

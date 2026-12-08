@@ -9,7 +9,8 @@ final class BookingRejected extends RuntimeException {
         RESERVATION_CONFLICT,
         RESERVATION_NOT_FOUND,
         RESERVATION_EXPIRED,
-        RESERVATION_CANCELLED
+        RESERVATION_CANCELLED,
+        RESERVATION_ALREADY_USED
     }
 
     private final Reason reason;

@@ -78,7 +78,7 @@ class ReservationController {
             case INVALID_REQUEST -> 400;
             case SPOT_NOT_FOUND, RESERVATION_NOT_FOUND -> 404;
             case SPOT_INCOMPATIBLE -> 422;
-            case RESERVATION_CONFLICT, RESERVATION_EXPIRED, RESERVATION_CANCELLED -> 409;
+            case RESERVATION_CONFLICT, RESERVATION_EXPIRED, RESERVATION_CANCELLED, RESERVATION_ALREADY_USED -> 409;
         };
         return ResponseEntity.status(status).body(new ErrorResponse(rejection.reason().name().toLowerCase(Locale.ROOT)));
     }

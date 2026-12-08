@@ -8,6 +8,7 @@ import java.net.http.HttpResponse;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
@@ -18,12 +19,15 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
+import coolparking.CoolParkingApplication;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -93,7 +97,8 @@ class ReservationHttpTest {
 
     @AfterEach
     void clearDatabase() {
-        jdbc.sql("TRUNCATE reservations, parking_spots").update();
+        jdbc.sql("TRUNCATE parking_sessions, reservations, parking_spots").update();
+        jdbc.sql("DELETE FROM tariff_versions WHERE id <> 'initial-v1'").update();
     }
 
     @Test
@@ -426,6 +431,326 @@ class ReservationHttpTest {
         assertThat(reservationCount()).isEqualTo(1);
     }
 
+    @Test
+    void registersEntryOnTheOriginalSpotAtTheScheduledStart() throws Exception {
+        UUID id = assertCreated(post(VALID_REQUEST));
+
+        JsonNode body = assertEntered(enter(id), id, "A", "A");
+        assertThat(body.get("enteredAt").stringValue()).isEqualTo(NOW.toString());
+        assertThat(body.get("tariffVersionId").stringValue()).isEqualTo("initial-v1");
+        assertThat(body.get("assignmentReason").stringValue()).isEqualTo("reserved_spot_available");
+        assertThat(jdbc.sql("""
+                SELECT id, spot_id, original_spot_id, entered_at, tariff_version_id FROM parking_sessions
+                WHERE reservation_id = :id AND exited_at IS NULL
+                """).param("id", id).query((row, index) -> List.of(row.getObject("id").toString(),
+                        row.getString("spot_id"), row.getString("original_spot_id"),
+                        row.getObject("entered_at", OffsetDateTime.class).toInstant().toString(),
+                        row.getString("tariff_version_id"))).single())
+                .containsExactly(body.get("sessionId").stringValue(), "A", "A", NOW.toString(), "initial-v1");
+    }
+
+    @Test
+    void rejectsInvalidUnknownEarlyExpiredAndCancelledEntry() throws Exception {
+        Reservation active = seedReservation("2030-01-01T10:15:00Z", "2030-01-01T11:00:00Z");
+        assertError(enter("1-1-1-1-1"), 400, "invalid_request");
+        assertError(enter(UUID.randomUUID()), 404, "reservation_not_found");
+        assertError(enter(active.id()), 409, "reservation_not_started");
+        when(clock.instant()).thenReturn(active.period().end());
+        assertError(enter(active.id()), 409, "reservation_expired");
+        when(clock.instant()).thenReturn(NOW);
+        assertCancelled(cancel(active.id().toString()));
+        assertError(enter(active.id()), 409, "reservation_cancelled");
+        assertThat(sessionCount()).isZero();
+    }
+
+    @Test
+    void repeatsOriginalConfirmationAfterExpiryAndTariffChange() throws Exception {
+        UUID id = assertCreated(post(VALID_REQUEST));
+        JsonNode original = assertEntered(enter(id), id, "A", "A");
+        Instant afterEnd = NOW.plusSeconds(7200);
+        when(clock.instant()).thenReturn(afterEnd);
+        jdbc.sql("INSERT INTO tariff_versions (id, effective_at) VALUES ('next-v2', :at)")
+                .param("at", afterEnd.atOffset(ZoneOffset.UTC)).update();
+
+        HttpResponse<String> repeat = enter(id);
+        assertThat(repeat.statusCode()).isEqualTo(200);
+        assertThat(JSON.readTree(repeat.body())).isEqualTo(original);
+        assertThat(sessionCount()).isEqualTo(1);
+    }
+
+    @Test
+    void createsExactlyOneSessionForConcurrentRequestsForOneReservation() throws Exception {
+        UUID id = assertCreated(post(VALID_REQUEST));
+        List<HttpResponse<String>> responses = race(() -> enter(id), () -> enter(id));
+
+        assertThat(responses).extracting(HttpResponse::statusCode).containsExactlyInAnyOrder(200, 201);
+        assertThat(JSON.readTree(responses.getFirst().body())).isEqualTo(JSON.readTree(responses.getLast().body()));
+        assertThat(sessionCount()).isEqualTo(1);
+    }
+
+    @Test
+    void rejectsCancellationAfterEntryAndCanStillExtendTheReservation() throws Exception {
+        Reservation original = seedReservation("2030-01-01T09:00:00Z", "2030-01-01T11:00:00Z");
+        assertEntered(enter(original.id()), original.id(), "A", "A");
+
+        assertError(cancel(original.id().toString()), 409, "reservation_already_used");
+        assertExtended(extend(original.id(), "2030-01-01T11:15:00Z"), original,
+                Instant.parse("2030-01-01T11:15:00Z"));
+        assertThat(sessionCount()).isEqualTo(1);
+        assertThat(booking.findReservation(original.id()).orElseThrow().cancelled()).isFalse();
+    }
+
+    @Test
+    void answersRepeatedEntryFromAFreshApplicationContext() throws Exception {
+        UUID id = assertCreated(post(VALID_REQUEST));
+        JsonNode original = assertEntered(enter(id), id, "A", "A");
+
+        try (var restarted = new SpringApplicationBuilder(CoolParkingApplication.class)
+                .profiles("booking").run("--server.port=0", "--server.address=127.0.0.1",
+                        "--spring.datasource.url=" + POSTGRES.getJdbcUrl(),
+                        "--spring.datasource.username=" + POSTGRES.getUsername(),
+                        "--spring.datasource.password=" + POSTGRES.getPassword())) {
+            int restartedPort = restarted.getEnvironment().getRequiredProperty("local.server.port", Integer.class);
+            HttpResponse<String> repeat = send(restartedPort, "POST", "/reservations/" + id + "/entry",
+                    HttpRequest.BodyPublishers.noBody());
+            assertThat(repeat.statusCode()).isEqualTo(200);
+            assertThat(JSON.readTree(repeat.body())).isEqualTo(original);
+        }
+        assertThat(sessionCount()).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void serializesCancellationWithFirstEntry(boolean entryFirst) throws Exception {
+        UUID id = assertCreated(post(VALID_REQUEST));
+        List<HttpResponse<String>> responses = orderedRace("A", entryFirst, () -> enter(id),
+                () -> cancel(id.toString()));
+
+        if (entryFirst) {
+            assertEntered(responses.getFirst(), id, "A", "A");
+            assertError(responses.getLast(), 409, "reservation_already_used");
+            assertThat(booking.findReservation(id).orElseThrow().cancelled()).isFalse();
+            assertThat(sessionCount()).isEqualTo(1);
+        } else {
+            assertError(responses.getFirst(), 409, "reservation_cancelled");
+            assertCancelled(responses.getLast());
+            assertCancelled(cancel(id.toString()));
+            assertThat(booking.findReservation(id).orElseThrow().cancelled()).isTrue();
+            assertThat(sessionCount()).isZero();
+        }
+    }
+
+    @Test
+    void choosesOnlyTheFreeCompatibleSpotForTheRemainderAndPreservesPlannedDates() throws Exception {
+        addSpot("B-occupied", 5000, "Type2");
+        addSpot("C-too-small", 4999, "Type2");
+        addSpot("D-conflict", 5000, "Type2");
+        addSpot("E-replacement", 5000, "Type2");
+        occupyBeforeEntry("A");
+        occupyBeforeEntry("B-occupied");
+        var original = seedReservation("2030-01-01T10:00:00Z", "2030-01-01T12:00:00Z");
+        seedReservation("D-conflict", "2030-01-01T11:30:00Z", "2030-01-01T13:00:00Z");
+        seedReservation("E-replacement", "2030-01-01T09:00:00Z", "2030-01-01T10:15:00.123456Z");
+        seedReservation("E-replacement", "2030-01-01T12:00:00Z", "2030-01-01T13:00:00Z");
+        when(clock.instant()).thenReturn(Instant.parse("2030-01-01T10:15:00.123456789Z"));
+
+        JsonNode entry = assertEntered(enter(original.id()), original.id(), "A", "E-replacement");
+        assertThat(entry.get("enteredAt").stringValue()).isEqualTo("2030-01-01T10:15:00.123456Z");
+        assertThat(entry.get("assignmentReason").stringValue()).isEqualTo("reserved_spot_occupied");
+        assertThat(booking.findReservation(original.id()).orElseThrow().period()).isEqualTo(original.period());
+        assertThat(jdbc.sql("SELECT lower(assignment_period) FROM reservations WHERE id = :id")
+                .param("id", original.id()).query(OffsetDateTime.class).single().toInstant())
+                .isEqualTo(Instant.parse("2030-01-01T10:15:00.123456Z"));
+        HttpResponse<String> repeat = enter(original.id());
+        assertThat(repeat.statusCode()).isEqualTo(200);
+        assertThat(JSON.readTree(repeat.body())).isEqualTo(entry);
+        assertCreated(post(requestFor("A", "2030-01-01T10:16:00Z", "2030-01-01T12:00:00Z")));
+        assertThat(sessionCount()).isEqualTo(3);
+    }
+
+    @Test
+    void reportsNoReplacementAndPreservesTheReservation() throws Exception {
+        occupyBeforeEntry("A");
+        UUID id = assertCreated(post(VALID_REQUEST));
+        Reservation original = booking.findReservation(id).orElseThrow();
+
+        assertNoReplacement(enter(id), "A");
+
+        assertThat(booking.findReservation(id)).contains(original);
+        assertThat(sessionCount()).isEqualTo(1);
+    }
+
+    @Test
+    void extendsOnTheReplacementSpotUpToTheNextReservation() throws Exception {
+        addSpot("C", 5000, "Type2");
+        occupyBeforeEntry("A");
+        var original = seedReservation("2030-01-01T10:00:00Z", "2030-01-01T12:00:00Z");
+        seedReservation("C", "2030-01-01T12:15:00Z", "2030-01-01T13:00:00Z");
+        assertEntered(enter(original.id()), original.id(), "A", "C");
+        var moved = booking.findReservation(original.id()).orElseThrow();
+
+        assertExtended(extend(original.id(), "2030-01-01T12:15:00Z"), moved,
+                Instant.parse("2030-01-01T12:15:00Z"));
+        assertError(extend(original.id(), "2030-01-01T12:16:00Z"), 409, "reservation_conflict");
+        assertThat(booking.findReservation(original.id()).orElseThrow().period())
+                .isEqualTo(new TimeWindow(original.period().start(), Instant.parse("2030-01-01T12:15:00Z")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void handlesCompetingEntriesWithOrWithoutAnotherCandidate(boolean anotherCandidate) throws Exception {
+        addSpot("B-original", 5000, "Type2");
+        addSpot("C", 5000, "Type2");
+        if (anotherCandidate) {
+            addSpot("D", 5000, "Type2");
+        }
+        occupyBeforeEntry("A");
+        occupyBeforeEntry("B-original");
+        var first = seedReservation("2030-01-01T10:00:00Z", "2030-01-01T11:00:00Z");
+        var second = seedReservation("B-original", "2030-01-01T10:00:00Z", "2030-01-01T11:00:00Z");
+
+        var responses = orderedRace("C", true, () -> enter(first.id()), () -> enter(second.id()));
+
+        assertEntered(responses.getFirst(), first.id(), "A", "C");
+        if (anotherCandidate) {
+            assertEntered(responses.getLast(), second.id(), "B-original", "D");
+            assertThat(sessionCount()).isEqualTo(4);
+        } else {
+            assertNoReplacement(responses.getLast(), "B-original");
+            assertThat(booking.findReservation(second.id())).contains(second);
+            assertThat(sessionCount()).isEqualTo(3);
+        }
+        assertThat(jdbc.sql("SELECT count(*) FROM parking_sessions WHERE spot_id = 'C' AND exited_at IS NULL")
+                .query(Long.class).single()).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void serializesReplacementWithCreation(boolean entryFirst) throws Exception {
+        addSpot("C", 5000, "Type2");
+        occupyBeforeEntry("A");
+        var original = seedReservation("2030-01-01T10:00:00Z", "2030-01-01T12:00:00Z");
+        String overlap = requestFor("C", "2030-01-01T11:30:00Z", "2030-01-01T13:00:00Z");
+
+        var responses = orderedRace("C", entryFirst, () -> enter(original.id()), () -> post(overlap));
+
+        if (entryFirst) {
+            assertEntered(responses.getFirst(), original.id(), "A", "C");
+            assertError(responses.getLast(), 409, "reservation_conflict");
+            assertThat(sessionCount()).isEqualTo(2);
+        } else {
+            assertNoReplacement(responses.getFirst(), "A");
+            assertCreated(responses.getLast());
+            assertThat(booking.findReservation(original.id())).contains(original);
+            assertThat(sessionCount()).isEqualTo(1);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void serializesReplacementWithExtension(boolean entryFirst) throws Exception {
+        addSpot("C", 5000, "Type2");
+        occupyBeforeEntry("A");
+        var original = seedReservation("2030-01-01T10:00:00Z", "2030-01-01T12:00:00Z");
+        seedReservation("C", "2030-01-01T12:00:00Z", "2030-01-01T13:00:00Z");
+        String extendedEnd = "2030-01-01T12:15:00Z";
+
+        var responses = orderedRace(entryFirst ? "C" : "A", entryFirst, () -> enter(original.id()),
+                () -> extend(original.id(), extendedEnd));
+
+        var saved = booking.findReservation(original.id()).orElseThrow();
+        if (entryFirst) {
+            assertEntered(responses.getFirst(), original.id(), "A", "C");
+            assertError(responses.getLast(), 409, "reservation_conflict");
+            assertThat(saved.spot().spotId()).isEqualTo("C");
+            assertThat(saved.period()).isEqualTo(original.period());
+            assertThat(sessionCount()).isEqualTo(2);
+        } else {
+            assertNoReplacement(responses.getFirst(), "A");
+            assertExtended(responses.getLast(), original, Instant.parse(extendedEnd));
+            assertThat(saved.spot()).isEqualTo(original.spot());
+            assertThat(saved.period().end()).isEqualTo(Instant.parse(extendedEnd));
+            assertThat(sessionCount()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void rollsBackReassignmentIfSessionInsertFailsAndAllowsRetry() throws Exception {
+        addSpot("C", 5000, "Type2");
+        occupyBeforeEntry("A");
+        var original = seedReservation("2030-01-01T10:00:00Z", "2030-01-01T12:00:00Z");
+        jdbc.sql("""
+                CREATE FUNCTION reject_test_reassignment() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF EXISTS (SELECT 1 FROM reservations WHERE id = NEW.reservation_id AND spot_id = 'C') THEN
+                        RAISE EXCEPTION 'Test session write failure after reassignment';
+                    END IF;
+                    RETURN NEW;
+                END;
+                $$
+                """).update();
+        jdbc.sql("""
+                CREATE TRIGGER reject_test_session BEFORE INSERT ON parking_sessions
+                FOR EACH ROW EXECUTE FUNCTION reject_test_reassignment()
+                """).update();
+        try {
+            HttpResponse<String> failed = enter(original.id());
+            assertStorageFailure(failed);
+            assertThat(JSON.readTree(failed.body()).has("sessionId")).isFalse();
+            assertThat(booking.findReservation(original.id())).contains(original);
+            assertThat(sessionCount()).isEqualTo(1);
+        } finally {
+            jdbc.sql("DROP TRIGGER reject_test_session ON parking_sessions").update();
+            jdbc.sql("DROP FUNCTION reject_test_reassignment()").update();
+        }
+        JsonNode retry = assertEntered(enter(original.id()), original.id(), "A", "C");
+        HttpResponse<String> repeated = enter(original.id());
+        assertThat(repeated.statusCode()).isEqualTo(200);
+        assertThat(JSON.readTree(repeated.body())).isEqualTo(retry);
+        assertThat(sessionCount()).isEqualTo(2);
+    }
+
+    private void occupyBeforeEntry(String spot) throws Exception {
+        Reservation prior = seedReservation(spot, "2030-01-01T09:00:00Z", "2030-01-01T10:00:00Z");
+        when(clock.instant()).thenReturn(NOW.minusSeconds(1));
+        assertEntered(enter(prior.id()), prior.id(), spot, spot);
+        when(clock.instant()).thenReturn(NOW);
+    }
+
+    private void addSpot(String id, int length, String connector) {
+        jdbc.sql("INSERT INTO parking_spots VALUES (:id, :length, 2000, :connector)")
+                .param("id", id).param("length", length).param("connector", connector).update();
+    }
+
+    private static String requestFor(String spot, String start, String end) {
+        return VALID_REQUEST.replace("\"A\"", "\"" + spot + "\"")
+                .replace("2030-01-01T13:00:00+03:00", start).replace("2030-01-01T14:00:00.123456+03:00", end);
+    }
+
+    private static void assertNoReplacement(HttpResponse<String> response, String spot) {
+        assertError(response, 409, "no_replacement_available");
+        assertThat(JSON.readTree(response.body()).get("originalSpotId").stringValue()).isEqualTo(spot);
+    }
+
+    private HttpResponse<String> enter(UUID id) throws IOException, InterruptedException {
+        return enter(id.toString());
+    }
+
+    private HttpResponse<String> enter(String id) throws IOException, InterruptedException {
+        return send("POST", "/reservations/" + id + "/entry", HttpRequest.BodyPublishers.noBody());
+    }
+
+    private static JsonNode assertEntered(HttpResponse<String> response, UUID id, String originalSpot, String spot) {
+        assertThat(response.statusCode()).as("HTTP response body: %s", response.body()).isEqualTo(201);
+        JsonNode body = JSON.readTree(response.body());
+        assertThat(body.size()).isEqualTo(7);
+        assertThat(UUID.fromString(body.get("sessionId").stringValue())).isNotNull();
+        assertThat(body.get("reservationId").stringValue()).isEqualTo(id.toString());
+        assertThat(body.get("originalSpotId").stringValue()).isEqualTo(originalSpot);
+        assertThat(body.get("spotId").stringValue()).isEqualTo(spot);
+        return body;
+    }
+
     private HttpResponse<String> post(String body) throws IOException, InterruptedException {
         return send("POST", "/reservations", HttpRequest.BodyPublishers.ofString(body));
     }
@@ -444,6 +769,11 @@ class ReservationHttpTest {
 
     private HttpResponse<String> send(String method, String path, HttpRequest.BodyPublisher body)
             throws IOException, InterruptedException {
+        return send(port, method, path, body);
+    }
+
+    private static HttpResponse<String> send(int port, String method, String path, HttpRequest.BodyPublisher body)
+            throws IOException, InterruptedException {
         HttpRequest request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
                 .timeout(Duration.ofSeconds(15))
                 .header("Content-Type", "application/json")
@@ -455,9 +785,13 @@ class ReservationHttpTest {
     }
 
     private Reservation seedReservation(String start, String end) {
+        return seedReservation("A", start, end);
+    }
+
+    private Reservation seedReservation(String spot, String start, String end) {
         TimeWindow period = new TimeWindow(Instant.parse(start), Instant.parse(end));
         BookingService earlierBooking = new BookingService(jdbc, transactions, Clock.fixed(period.start(), ZoneOffset.UTC));
-        return earlierBooking.reserve(new SpotRequest("A", new Vehicle(5000, 2000), "Type2"), period);
+        return earlierBooking.reserve(new SpotRequest(spot, new Vehicle(5000, 2000), "Type2"), period);
     }
 
     private List<HttpResponse<String>> race(Callable<HttpResponse<String>> first, Callable<HttpResponse<String>> second)
@@ -470,6 +804,23 @@ class ReservationHttpTest {
                 attempts.add(workers.submit(second));
             });
             return List.of(attempts.getFirst().get(15, TimeUnit.SECONDS), attempts.getLast().get(15, TimeUnit.SECONDS));
+        }
+    }
+
+    private List<HttpResponse<String>> orderedRace(String lockedSpot, boolean firstWins,
+                                                   Callable<HttpResponse<String>> first,
+                                                   Callable<HttpResponse<String>> second) throws Exception {
+        BookingDatabaseFixtures fixtures = new BookingDatabaseFixtures(jdbc);
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            List<Future<HttpResponse<String>>> attempts = new ArrayList<>();
+            fixtures.synchronizeReservationsForSpot(transactions, lockedSpot, () -> {
+                attempts.add(workers.submit(firstWins ? first : second));
+                fixtures.awaitWaitingTransactions(1);
+                attempts.add(workers.submit(firstWins ? second : first));
+            });
+            HttpResponse<String> earliest = attempts.getFirst().get(15, TimeUnit.SECONDS);
+            HttpResponse<String> latest = attempts.getLast().get(15, TimeUnit.SECONDS);
+            return firstWins ? List.of(earliest, latest) : List.of(latest, earliest);
         }
     }
 
@@ -513,5 +864,9 @@ class ReservationHttpTest {
 
     private long reservationCount() {
         return jdbc.sql("SELECT count(*) FROM reservations").query(Long.class).single();
+    }
+
+    private long sessionCount() {
+        return jdbc.sql("SELECT count(*) FROM parking_sessions").query(Long.class).single();
     }
 }

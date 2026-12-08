@@ -31,7 +31,7 @@ class ReservationMigrationTest {
         UUID replacement = UUID.randomUUID();
         insertReservation(jdbc, existing);
 
-        Flyway.configure().dataSource(dataSource).load().migrate();
+        Flyway.configure().dataSource(dataSource).target("2").load().migrate();
 
         assertThat(jdbc.sql("SELECT cancelled FROM reservations WHERE id = :id")
                 .param("id", existing).query(Boolean.class).single()).isFalse();
@@ -50,12 +50,59 @@ class ReservationMigrationTest {
                 .containsExactlyInAnyOrder(existing, replacement);
         assertThat(jdbc.sql("SELECT id FROM reservations WHERE NOT cancelled").query(UUID.class).single())
                 .isEqualTo(replacement);
+
+        Flyway.configure().dataSource(dataSource).load().migrate();
+
+        assertThat(jdbc.sql("SELECT id FROM reservations WHERE NOT admitted AND assignment_start IS NULL")
+                .query(UUID.class).list()).containsExactlyInAnyOrder(existing, replacement);
+        assertThat(jdbc.sql("SELECT id FROM reservations WHERE cancelled").query(UUID.class).single())
+                .isEqualTo(existing);
+        jdbc.sql("INSERT INTO parking_spots VALUES ('C', 5000, 2000, NULL)").update();
+        UUID expired = UUID.randomUUID();
+        insertReservation(jdbc, expired, "C", "10:00", "10:15");
+        assertThatThrownBy(() -> moveReservation(jdbc, replacement, "11:00"))
+                .rootCause().isInstanceOfSatisfying(PSQLException.class,
+                        failure -> assertThat(failure.getSQLState()).isEqualTo("23514"));
+        moveReservation(jdbc, replacement, "10:15");
+        insertReservation(jdbc, UUID.randomUUID(), "C", "11:00", "12:00");
+        assertThatThrownBy(() -> insertReservation(jdbc, UUID.randomUUID(), "C", "10:14", "10:16"))
+                .rootCause().isInstanceOfSatisfying(PSQLException.class,
+                        failure -> assertThat(failure.getSQLState()).isEqualTo("23P01"));
+
+        insertSession(jdbc, replacement, "C");
+        assertThatThrownBy(() -> insertSession(jdbc, replacement, "A"))
+                .rootCause().isInstanceOfSatisfying(PSQLException.class,
+                        failure -> assertThat(failure.getSQLState()).isEqualTo("23505"));
+        assertThatThrownBy(() -> insertSession(jdbc, expired, "C"))
+                .rootCause().isInstanceOfSatisfying(PSQLException.class,
+                        failure -> assertThat(failure.getSQLState()).isEqualTo("23505"));
+        jdbc.sql("UPDATE parking_sessions SET exited_at = entered_at").update();
+        insertSession(jdbc, expired, "C");
     }
 
     private static void insertReservation(JdbcClient jdbc, UUID id) {
+        insertReservation(jdbc, id, "A", "10:00", "11:00");
+    }
+
+    private static void insertReservation(JdbcClient jdbc, UUID id, String spot, String start, String end) {
         jdbc.sql("""
                 INSERT INTO reservations (id, spot_id, period, vehicle_length_mm, vehicle_width_mm)
-                VALUES (:id, 'A', tstzrange('2030-01-01 10:00:00+00', '2030-01-01 11:00:00+00', '[)'), 4500, 1800)
-                """).param("id", id).update();
+                VALUES (:id, :spot, tstzrange(CAST(:start AS timestamptz), CAST(:end AS timestamptz), '[)'), 4500, 1800)
+                """).param("id", id).param("spot", spot)
+                .param("start", "2030-01-01T" + start + ":00Z").param("end", "2030-01-01T" + end + ":00Z").update();
+    }
+
+    private static void moveReservation(JdbcClient jdbc, UUID id, String start) {
+        jdbc.sql("""
+                UPDATE reservations SET spot_id = 'C', admitted = true,
+                    assignment_start = CAST(:start AS timestamptz) WHERE id = :id
+                """).param("id", id).param("start", "2030-01-01T" + start + ":00Z").update();
+    }
+
+    private static void insertSession(JdbcClient jdbc, UUID reservation, String spot) {
+        jdbc.sql("""
+                INSERT INTO parking_sessions (id, reservation_id, original_spot_id, spot_id, entered_at, tariff_version_id)
+                VALUES (:id, :reservation, 'A', :spot, '2030-01-01T10:15:00Z', 'initial-v1')
+                """).param("id", UUID.randomUUID()).param("reservation", reservation).param("spot", spot).update();
     }
 }

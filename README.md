@@ -1,6 +1,6 @@
 # Cool parking
 
-Курсовой проект сервиса бронирования парковочных мест на Java и Spring Boot. Водитель бронирует место, оператор регистрирует въезд и выезд, а сервис рассчитывает плату за фактическое время стоянки.
+Курсовой проект сервиса управления парковкой на Java и Spring Boot. Водитель бронирует место, оператор регистрирует въезд, а сервис подбирает замену, если назначенное место физически занято. Выезд и расчёт за стоянку запланированы. [Дорожная карта](plans/roadmap.md)
 
 ## Локальный запуск
 
@@ -19,7 +19,7 @@ java -jar build/libs/cool-parking.jar --server.address=127.0.0.1 --server.port=0
 
 Для профиля `booking` подготовьте пустую базу PostgreSQL и передайте настройки через `SPRING_DATASOURCE_URL` (JDBC URL), `SPRING_DATASOURCE_USERNAME` и `SPRING_DATASOURCE_PASSWORD`. Flyway применяет миграции при запуске. Роли миграции нужны права на создание таблиц в целевой схеме и установку `btree_gist`. Если роли приложения такие права на расширение не выданы, администратор базы заранее выполняет `CREATE EXTENSION IF NOT EXISTS btree_gist;` в этой базе.
 
-### Пример бронирования
+### Пример бронирования и въезда
 
 После сборки JAR запустите отдельную локальную PostgreSQL и дождитесь сообщения о готовности принимать подключения в журнале контейнера.
 
@@ -41,7 +41,7 @@ java -jar build/libs/cool-parking.jar --spring.profiles.active=booking --server.
 
 ```powershell
 docker exec cool-parking-postgres psql -U parking -d cool_parking -v ON_ERROR_STOP=1 -c "INSERT INTO parking_spots (id, max_length_mm, max_width_mm, charging_connector) VALUES ('A-01', 5000, 2000, 'Type2') ON CONFLICT (id) DO NOTHING;"
-$start = [DateTimeOffset]::UtcNow.AddMinutes(2)
+$start = [DateTimeOffset]::UtcNow.AddSeconds(15)
 $body = @{
     spotId = 'A-01'
     start = $start.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
@@ -50,10 +50,24 @@ $body = @{
     vehicleWidthMm = 1850
     chargingConnector = 'Type2'
 } | ConvertTo-Json
-Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8080/reservations' -ContentType 'application/json' -Body $body
+$reservation = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8080/reservations' -ContentType 'application/json' -Body $body
+$reservation
 ```
 
-При успехе сервер вернёт HTTP 201 с идентификатором брони, идентификатором места и границами интервала в UTC. Для завершения примера остановите приложение через `Ctrl+C` и выполните `docker stop cool-parking-postgres`. Временный контейнер с данными примера удалится при остановке.
+При успехе сервер вернёт HTTP 201 с идентификатором брони, идентификатором места и границами интервала в UTC. Дождитесь начала брони и зарегистрируйте въезд.
+
+```powershell
+while ([DateTimeOffset]::UtcNow -lt $start) {
+    Start-Sleep -Milliseconds 250
+}
+$entryUri = "http://127.0.0.1:8080/reservations/$($reservation.reservationId)/entry"
+Invoke-RestMethod -Method Post -Uri $entryUri
+Invoke-RestMethod -Method Post -Uri $entryUri
+```
+
+Первый въезд возвращает HTTP 201 с идентификатором сессии, временем въезда в UTC, исходным и фактическим местами, причиной назначения и версией тарифа. Повтор возвращает HTTP 200 с тем же подтверждением. Въезд при занятом месте переносит остаток брони на подходящую замену. Если такой замены нет, сервис возвращает HTTP 409 с кодом `no_replacement_available`.
+
+Для завершения примера остановите приложение через `Ctrl+C` и выполните `docker stop cool-parking-postgres`. Временный контейнер с данными примера удалится при остановке.
 
 ## Документация
 
