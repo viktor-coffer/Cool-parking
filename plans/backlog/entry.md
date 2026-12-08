@@ -2,7 +2,7 @@
 
 Бронь задаёт плановый интервал. Парковочная сессия фиксирует фактическое присутствие автомобиля. Окончание брони само по себе не освобождает физическое место.
 
-Требования FR-03 и FR-04 прорабатываются в изменении OpenSpec [add-parking-entry](../../openspec/changes/add-parking-entry/proposal.md).
+Требования FR-03 и FR-04 реализованы. [Действующая спецификация парковочной сессии](../../openspec/specs/parking-session/spec.md) и [архив изменения add-parking-entry](../../openspec/changes/archive/2026-12-08-add-parking-entry/proposal.md).
 
 | ID | Действие | Ожидаемый результат |
 |---|---|---|
