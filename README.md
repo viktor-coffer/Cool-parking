@@ -1,6 +1,6 @@
 # Cool parking
 
-Курсовой проект сервиса управления парковкой на Java и Spring Boot. Водитель бронирует место, оператор регистрирует въезд, а сервис подбирает замену, если назначенное место физически занято. Выезд и расчёт за стоянку запланированы. [Дорожная карта](plans/roadmap.md)
+Курсовой проект сервиса управления парковкой на Java и Spring Boot. Водитель бронирует место, оператор регистрирует въезд и выезд. Сервис подбирает замену занятому месту, выставляет счёт за фактическую стоянку и отправляет поручение имитатору платежей. [Дорожная карта](plans/roadmap.md)
 
 ## Быстрый запуск с Docker Compose
 
@@ -14,7 +14,7 @@ Compose соберёт приложение в контейнере и запу�
 
 Для остановки нажмите `Ctrl+C` и выполните `docker compose down`. Данные PostgreSQL сохраняются между запусками. Чтобы удалить данные и начать с пустой базы, выполните `docker compose down --volumes`.
 
-### Пример бронирования и въезда
+### Пример бронирования, въезда и выезда
 
 После запуска приложения откройте второе окно PowerShell в корне проекта, добавьте место и запросите бронь на час.
 
@@ -40,11 +40,27 @@ while ([DateTimeOffset]::UtcNow -lt $start) {
     Start-Sleep -Milliseconds 250
 }
 $entryUri = "http://127.0.0.1:8080/reservations/$($reservation.reservationId)/entry"
-Invoke-RestMethod -Method Post -Uri $entryUri
+$entry = Invoke-RestMethod -Method Post -Uri $entryUri
+$entry
 Invoke-RestMethod -Method Post -Uri $entryUri
 ```
 
 Первый въезд возвращает HTTP 201 с идентификатором сессии, временем въезда в UTC, исходным и фактическим местами, причиной назначения и версией тарифа. Повтор возвращает HTTP 200 с тем же подтверждением. Въезд при занятом месте переносит остаток брони на подходящую замену. Если такой замены нет, сервис возвращает HTTP 409 с кодом `no_replacement_available`.
+
+Зарегистрируйте выезд по идентификатору сессии.
+
+```powershell
+$exitUri = "http://127.0.0.1:8080/parking-sessions/$($entry.sessionId)/exit"
+$exit = Invoke-RestMethod -Method Post -Uri $exitUri
+$exit
+Invoke-RestMethod -Method Post -Uri $exitUri
+```
+
+Первый выезд возвращает HTTP 201 с фактическим временем, версией тарифа, идентификатором счёта и суммой в RUB. Повтор возвращает HTTP 200 с теми же данными. Поручение обрабатывается после фиксации выезда. Состояние оплаты можно увидеть в PostgreSQL.
+
+```powershell
+docker compose exec -T db psql -U parking -d cool_parking -v ON_ERROR_STOP=1 -c "SELECT i.status AS invoice_status, p.status AS payment_status, p.payment_key, o.processed_at FROM invoices i JOIN payments p ON p.invoice_id = i.id JOIN payment_outbox o USING (payment_key) WHERE i.id = '$($exit.invoiceId)';"
+```
 
 Чтобы повторить пример с тем же местом, начните с пустой базы.
 
@@ -64,6 +80,10 @@ java -jar build/libs/cool-parking.jar --server.address=127.0.0.1 --server.port=0
 ### Подключение PostgreSQL
 
 Для профиля `booking` подготовьте пустую базу PostgreSQL и передайте настройки через `SPRING_DATASOURCE_URL` (JDBC URL), `SPRING_DATASOURCE_USERNAME` и `SPRING_DATASOURCE_PASSWORD`. Flyway применяет миграции при запуске. Роли миграции нужны права на создание таблиц в целевой схеме и установку `btree_gist`. Если роли приложения такие права на расширение не выданы, администратор базы заранее выполняет `CREATE EXTENSION IF NOT EXISTS btree_gist;` в этой базе.
+
+Начальная ставка составляет 120.00 RUB/ч. Для публикации версии добавьте в `tariff_versions` уникальные `id` и `effective_at` и ставку `hourly_rate`. Заполните `evening_rate`, чтобы с 18:00 до 00:00 UTC применялась вечерняя ставка.
+
+Параметр приложения `parking.payment.simulation` принимает `APPROVE` по умолчанию, `DECLINE` для явного отказа и `LOSE_FIRST_APPROVAL` для потери первого ответа после сохранения списания. Его можно передать при запуске JAR как `--parking.payment.simulation=LOSE_FIRST_APPROVAL`.
 
 ## Документация
 

@@ -31,6 +31,7 @@ import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -46,9 +47,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.when;
 import static org.springframework.boot.test.context.SpringBootTest.WebEnvironment.RANDOM_PORT;
 
+@Testcontainers
 @SpringBootTest(webEnvironment = RANDOM_PORT, properties = "server.address=127.0.0.1")
 @ActiveProfiles("booking")
-@Testcontainers
+@DirtiesContext
 class ReservationHttpTest {
 
     private static final Instant NOW = Instant.parse("2030-01-01T10:00:00Z");
@@ -97,7 +99,10 @@ class ReservationHttpTest {
 
     @AfterEach
     void clearDatabase() {
-        jdbc.sql("TRUNCATE parking_sessions, reservations, parking_spots").update();
+        jdbc.sql("""
+                TRUNCATE payment_outbox, payments, invoices, parking_sessions, reservations, parking_spots,
+                    simulated_payment_results
+                """).update();
         jdbc.sql("DELETE FROM tariff_versions WHERE id <> 'initial-v1'").update();
     }
 
@@ -469,7 +474,7 @@ class ReservationHttpTest {
         JsonNode original = assertEntered(enter(id), id, "A", "A");
         Instant afterEnd = NOW.plusSeconds(7200);
         when(clock.instant()).thenReturn(afterEnd);
-        jdbc.sql("INSERT INTO tariff_versions (id, effective_at) VALUES ('next-v2', :at)")
+        jdbc.sql("INSERT INTO tariff_versions (id, effective_at, hourly_rate) VALUES ('next-v2', :at, 180)")
                 .param("at", afterEnd.atOffset(ZoneOffset.UTC)).update();
 
         HttpResponse<String> repeat = enter(id);
@@ -486,6 +491,121 @@ class ReservationHttpTest {
         assertThat(responses).extracting(HttpResponse::statusCode).containsExactlyInAnyOrder(200, 201);
         assertThat(JSON.readTree(responses.getFirst().body())).isEqualTo(JSON.readTree(responses.getLast().body()));
         assertThat(sessionCount()).isEqualTo(1);
+    }
+
+    @Test
+    void exitsAfterReservationEndUsingTariffAtEntryAndReleasesTheSpot() throws Exception {
+        UUID reservation = assertCreated(post(VALID_REQUEST));
+        String session = assertEntered(enter(reservation), reservation, "A", "A").get("sessionId").stringValue();
+        Reservation next = seedReservation("2030-01-01T11:01:00Z", "2030-01-01T12:00:00Z");
+        jdbc.sql("""
+                INSERT INTO tariff_versions (id, effective_at, hourly_rate) VALUES ('next-v2', :at, 180)
+                """).param("at", NOW.plusSeconds(60).atOffset(ZoneOffset.UTC)).update();
+        Instant exitTime = NOW.plusSeconds(4500).plusNanos(123_456_789);
+        when(clock.instant()).thenReturn(exitTime);
+
+        HttpResponse<String> response = recordExit(session);
+        assertThat(response.statusCode()).as("HTTP response body: %s", response.body()).isEqualTo(201);
+        JsonNode body = JSON.readTree(response.body());
+        assertThat(body.size()).isEqualTo(8);
+        assertThat(body.get("sessionId").stringValue()).isEqualTo(session);
+        assertThat(body.get("spotId").stringValue()).isEqualTo("A");
+        assertThat(body.get("enteredAt").stringValue()).isEqualTo(NOW.toString());
+        assertThat(body.get("exitedAt").stringValue()).isEqualTo("2030-01-01T11:15:00.123456Z");
+        assertThat(body.get("tariffVersionId").stringValue()).isEqualTo("initial-v1");
+        assertThat(body.get("amount").decimalValue()).isEqualByComparingTo("150.00");
+        assertThat(body.get("currency").stringValue()).isEqualTo("RUB");
+        UUID invoiceId = UUID.fromString(body.get("invoiceId").stringValue());
+        assertThat(jdbc.sql("SELECT session_id FROM invoices WHERE id = :id")
+                .param("id", invoiceId).query(UUID.class).single()).isEqualTo(UUID.fromString(session));
+        assertThat(jdbc.sql("SELECT exited_at FROM parking_sessions WHERE id = :id")
+                .param("id", UUID.fromString(session)).query(OffsetDateTime.class).single().toInstant().toString())
+                .isEqualTo("2030-01-01T11:15:00.123456Z");
+        assertThat(booking.findReservation(reservation).orElseThrow().period().end())
+                .isEqualTo(Instant.parse("2030-01-01T11:00:00.123456Z"));
+        assertEntered(enter(next.id()), next.id(), "A", "A");
+    }
+
+    @Test
+    void usesTheSavedEveningTariffAcrossMidnight() throws Exception {
+        Instant start = Instant.parse("2030-01-01T17:30:00Z");
+        jdbc.sql("""
+                INSERT INTO tariff_versions (id, effective_at, hourly_rate, evening_rate)
+                VALUES ('evening-v1', :at, 120, 60)
+                """).param("at", start.atOffset(ZoneOffset.UTC)).update();
+        when(clock.instant()).thenReturn(start);
+        Reservation reservation = seedReservation(start.toString(), "2030-01-01T19:00:00Z");
+        String session = assertEntered(enter(reservation.id()), reservation.id(), "A", "A")
+                .get("sessionId").stringValue();
+        when(clock.instant()).thenReturn(Instant.parse("2030-01-02T00:30:00Z"));
+
+        HttpResponse<String> response = recordExit(session);
+        assertThat(response.statusCode()).isEqualTo(201);
+        assertThat(JSON.readTree(response.body()).get("amount").decimalValue()).isEqualByComparingTo("480.00");
+    }
+
+    @Test
+    void rejectsInvalidUnknownAndPrematureExit() throws Exception {
+        UUID reservation = assertCreated(post(VALID_REQUEST));
+        String session = assertEntered(enter(reservation), reservation, "A", "A").get("sessionId").stringValue();
+        assertError(recordExit("1-1-1-1-1"), 400, "invalid_request");
+        assertError(recordExit(UUID.randomUUID().toString()), 404, "session_not_found");
+        when(clock.instant()).thenReturn(NOW.minusNanos(1000));
+        assertError(recordExit(session), 409, "exit_before_entry");
+        assertThat(jdbc.sql("SELECT count(*) FROM parking_sessions WHERE exited_at IS NULL")
+                .query(Long.class).single()).isEqualTo(1);
+        assertBillingRecordCounts(0);
+    }
+
+    @Test
+    void replaysConcurrentExitAndPreservesTheConfirmationAfterPayment() throws Exception {
+        UUID reservation = assertCreated(post(VALID_REQUEST));
+        String session = assertEntered(enter(reservation), reservation, "A", "A").get("sessionId").stringValue();
+        when(clock.instant()).thenReturn(NOW.plusSeconds(1800));
+        List<HttpResponse<String>> responses = race(() -> recordExit(session), () -> recordExit(session));
+
+        assertThat(responses).extracting(HttpResponse::statusCode).containsExactlyInAnyOrder(200, 201);
+        assertThat(responses.getFirst().body()).isEqualTo(responses.getLast().body());
+        assertBillingRecordCounts(1);
+        Instant deadline = Instant.now().plusSeconds(10);
+        int processed;
+        do {
+            processed = jdbc.sql("""
+                    SELECT count(*) FROM payment_outbox o JOIN payments p USING (payment_key)
+                    JOIN invoices i ON i.id = p.invoice_id
+                    JOIN simulated_payment_results s ON s.payment_key = o.payment_key
+                    WHERE o.processed_at IS NOT NULL AND p.status = 'CONFIRMED'
+                        AND i.status = 'PAID' AND s.result = 'CONFIRMED' AND s.amount = i.amount
+                    """).query(Integer.class).single();
+            if (processed == 0) {
+                Thread.sleep(Duration.ofMillis(50));
+            }
+        } while (processed == 0 && Instant.now().isBefore(deadline));
+        assertThat(processed).isEqualTo(1);
+        when(clock.instant()).thenReturn(NOW.plusSeconds(3600));
+        HttpResponse<String> replay = recordExit(session);
+        assertThat(replay.statusCode()).isEqualTo(200);
+        assertThat(replay.body()).isEqualTo(responses.getFirst().body());
+    }
+
+    @Test
+    void rollsBackExitAndBillingIfTheOutboxWriteFails() throws Exception {
+        UUID reservation = assertCreated(post(VALID_REQUEST));
+        String session = assertEntered(enter(reservation), reservation, "A", "A").get("sessionId").stringValue();
+        when(clock.instant()).thenReturn(NOW.plusSeconds(900));
+        jdbc.sql("""
+                ALTER TABLE payment_outbox ADD CONSTRAINT reject_test_payment CHECK (false)
+                """).update();
+        try {
+            assertStorageFailure(recordExit(session));
+            assertThat(jdbc.sql("SELECT count(*) FROM parking_sessions WHERE exited_at IS NULL")
+                    .query(Long.class).single()).isEqualTo(1);
+            assertBillingRecordCounts(0);
+        } finally {
+            jdbc.sql("ALTER TABLE payment_outbox DROP CONSTRAINT reject_test_payment").update();
+        }
+        assertThat(recordExit(session).statusCode()).isEqualTo(201);
+        assertBillingRecordCounts(1);
     }
 
     @Test
@@ -738,6 +858,18 @@ class ReservationHttpTest {
 
     private HttpResponse<String> enter(String id) throws IOException, InterruptedException {
         return send("POST", "/reservations/" + id + "/entry", HttpRequest.BodyPublishers.noBody());
+    }
+
+    private HttpResponse<String> recordExit(String id) throws IOException, InterruptedException {
+        return send("POST", "/parking-sessions/" + id + "/exit", HttpRequest.BodyPublishers.noBody());
+    }
+
+    private void assertBillingRecordCounts(int expected) {
+        assertThat(jdbc.sql("""
+                SELECT (SELECT count(*) FROM invoices), (SELECT count(*) FROM payments),
+                    (SELECT count(*) FROM payment_outbox)
+                """).query((row, index) -> List.of(row.getInt(1), row.getInt(2), row.getInt(3))).single())
+                .containsExactly(expected, expected, expected);
     }
 
     private static JsonNode assertEntered(HttpResponse<String> response, UUID id, String originalSpot, String spot) {

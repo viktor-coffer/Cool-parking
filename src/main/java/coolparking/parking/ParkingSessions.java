@@ -1,5 +1,8 @@
 package coolparking.parking;
 
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
@@ -23,12 +26,29 @@ class ParkingSessions {
 
     Optional<ParkingSession> findByReservation(UUID id) {
         return jdbc.sql("""
-                SELECT id, original_spot_id, spot_id, entered_at, tariff_version_id
+                SELECT id, reservation_id, original_spot_id, spot_id, entered_at, tariff_version_id, exited_at
                 FROM parking_sessions WHERE reservation_id = :id
-                """).param("id", id).query((row, index) -> new ParkingSession(row.getObject("id", UUID.class), id,
-                        row.getString("original_spot_id"), row.getString("spot_id"),
-                        row.getObject("entered_at", OffsetDateTime.class).toInstant(),
-                        row.getString("tariff_version_id"))).optional();
+                """).param("id", id).query(ParkingSessions::readSession).optional();
+    }
+
+    Optional<ParkingSession> lockById(UUID id) {
+        return jdbc.sql("""
+                SELECT id, reservation_id, original_spot_id, spot_id, entered_at, tariff_version_id, exited_at
+                FROM parking_sessions WHERE id = :id FOR NO KEY UPDATE
+                """).param("id", id).query(ParkingSessions::readSession).optional();
+    }
+
+    private static ParkingSession readSession(ResultSet row, int index) throws SQLException {
+        OffsetDateTime exitedAt = row.getObject("exited_at", OffsetDateTime.class);
+        return new ParkingSession(row.getObject("id", UUID.class), row.getObject("reservation_id", UUID.class),
+                row.getString("original_spot_id"), row.getString("spot_id"),
+                row.getObject("entered_at", OffsetDateTime.class).toInstant(),
+                row.getString("tariff_version_id"), exitedAt == null ? null : exitedAt.toInstant());
+    }
+
+    void close(UUID id, Instant exitedAt) {
+        jdbc.sql("UPDATE parking_sessions SET exited_at = :exitedAt WHERE id = :id")
+                .param("id", id).param("exitedAt", exitedAt.atOffset(ZoneOffset.UTC)).update();
     }
 
     Set<String> occupiedSpots(String original, String candidate) {

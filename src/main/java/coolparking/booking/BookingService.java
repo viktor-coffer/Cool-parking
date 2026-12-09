@@ -107,7 +107,7 @@ public class BookingService {
     }
 
     @Transactional(propagation = Propagation.MANDATORY)
-    public void lockEntrySpots(String original, String candidate) {
+    public void lockSpotsForParking(String original, String candidate) {
         if (candidate == null || candidate.equals(original)) {
             lockSpot(original);
         } else {

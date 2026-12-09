@@ -1,5 +1,6 @@
 package coolparking.booking;
 
+import java.math.BigDecimal;
 import java.util.UUID;
 
 import org.flywaydb.core.Flyway;
@@ -51,7 +52,7 @@ class ReservationMigrationTest {
         assertThat(jdbc.sql("SELECT id FROM reservations WHERE NOT cancelled").query(UUID.class).single())
                 .isEqualTo(replacement);
 
-        Flyway.configure().dataSource(dataSource).load().migrate();
+        Flyway.configure().dataSource(dataSource).target("3").load().migrate();
 
         assertThat(jdbc.sql("SELECT id FROM reservations WHERE NOT admitted AND assignment_start IS NULL")
                 .query(UUID.class).list()).containsExactlyInAnyOrder(existing, replacement);
@@ -78,6 +79,17 @@ class ReservationMigrationTest {
                         failure -> assertThat(failure.getSQLState()).isEqualTo("23505"));
         jdbc.sql("UPDATE parking_sessions SET exited_at = entered_at").update();
         insertSession(jdbc, expired, "C");
+
+        Flyway.configure().dataSource(dataSource).load().migrate();
+
+        assertThat(jdbc.sql("""
+                SELECT t.hourly_rate FROM parking_sessions s JOIN tariff_versions t ON s.tariff_version_id = t.id
+                WHERE s.reservation_id = :reservation AND s.exited_at IS NULL AND t.id = 'initial-v1'
+                """).param("reservation", expired).query(BigDecimal.class).single())
+                .isEqualByComparingTo("120.00");
+        assertThatThrownBy(() -> jdbc.sql("UPDATE tariff_versions SET hourly_rate = 180 WHERE id = 'initial-v1'")
+                .update()).rootCause().isInstanceOfSatisfying(PSQLException.class,
+                        failure -> assertThat(failure.getSQLState()).isEqualTo("23514"));
     }
 
     private static void insertReservation(JdbcClient jdbc, UUID id) {

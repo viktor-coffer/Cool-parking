@@ -63,7 +63,7 @@ class EntryService {
             if (previous.isPresent()) {
                 return new Confirmation(previous.orElseThrow(), false);
             }
-            booking.lockEntrySpots(reservation.spotId(), candidate);
+            booking.lockSpotsForParking(reservation.spotId(), candidate);
             Instant enteredAt = clock.instant().truncatedTo(ChronoUnit.MICROS);
             requireActive(reservation, enteredAt);
             Set<String> occupied = sessions.occupiedSpots(reservation.spotId(), candidate);
@@ -74,7 +74,7 @@ class EntryService {
             }
 
             ParkingSession session = new ParkingSession(UUID.randomUUID(), id, reservation.spotId(),
-                    assignment.orElseThrow(), enteredAt, billing.tariffVersionAt(enteredAt));
+                    assignment.orElseThrow(), enteredAt, billing.tariffVersionAt(enteredAt), null);
             sessions.insert(session);
             return new Confirmation(session, true);
         });

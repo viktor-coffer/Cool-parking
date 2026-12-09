@@ -30,7 +30,7 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-@SpringBootTest
+@SpringBootTest(properties = "parking.payment.dispatch-enabled=false")
 @ActiveProfiles("booking")
 @Testcontainers
 class BookingDatabaseTest {
@@ -62,7 +62,7 @@ class BookingDatabaseTest {
 
     @AfterEach
     void clearDatabase() {
-        jdbc.sql("TRUNCATE parking_sessions, reservations, parking_spots").update();
+        jdbc.sql("TRUNCATE payment_outbox, payments, invoices, parking_sessions, reservations, parking_spots").update();
         jdbc.sql("DELETE FROM tariff_versions WHERE id <> 'initial-v1'").update();
     }
 
@@ -101,7 +101,7 @@ class BookingDatabaseTest {
 
     @Test
     void selectsTariffVersionAtItsEffectiveInstant() {
-        jdbc.sql("INSERT INTO tariff_versions (id, effective_at) VALUES ('next-v2', :at)")
+        jdbc.sql("INSERT INTO tariff_versions (id, effective_at, hourly_rate) VALUES ('next-v2', :at, 180)")
                 .param("at", OffsetDateTime.ofInstant(NOW, ZoneOffset.UTC)).update();
 
         assertThat(billing.tariffVersionAt(NOW.minusNanos(1_000))).isEqualTo("initial-v1");
