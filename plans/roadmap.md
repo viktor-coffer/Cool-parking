@@ -1,9 +1,7 @@
 # Дорожная карта
 
-Реализованы базовое приложение, создание, продление и отмена брони (FR-01, FR-02), регистрация въезда и подбор замены занятому месту (FR-03, FR-04). [Спецификация запуска](../openspec/specs/application-bootstrap/spec.md), [спецификация бронирования](../openspec/specs/parking-reservation/spec.md), [спецификация парковочной сессии](../openspec/specs/parking-session/spec.md).
+Реализованы базовое приложение, создание, продление и отмена брони (FR-01, FR-02), регистрация въезда и подбор замены занятому месту (FR-03, FR-04), регистрация выезда, расчёт за фактическую стоянку и оплата через имитатор (FR-05, FR-06).
 
-| Направление | Материалы для проработки |
-|---|---|
-| Расчёт за фактическую стоянку | [Выезд, тарификация и оплата](backlog/billing.md) |
+[Запуск](../openspec/specs/application-bootstrap/spec.md) · [Бронирование](../openspec/specs/parking-reservation/spec.md) · [Парковочная сессия](../openspec/specs/parking-session/spec.md) · [Расчёт и оплата](../openspec/specs/parking-billing/spec.md)
 
 [Бэклог и правила его ведения](backlog/README.md)
